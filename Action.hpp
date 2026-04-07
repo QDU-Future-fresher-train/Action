@@ -3,7 +3,16 @@
 // clang-format off
 /* === MODULE MANIFEST V2 ===
 module_description: 电机转动45度
-constructor_args: []
+constructor_args:
+  - motor_yaw: '@&motor_yaw'
+  - position_pid_param:
+      k: 1.0
+      p: 0.0
+      i: 0.0
+      d: 0.0
+      i_limit: 0.0
+      out_limit: 1.0
+      cycle: true
 template_args: []
 required_hardware: []
 depends:
@@ -11,45 +20,41 @@ depends:
 === END MANIFEST === */
 // clang-format on
 
+#include <cstdlib>
+#include <cstring>
+
 #include "Motor.hpp"
 #include "app_framework.hpp"
 #include "cycle_value.hpp"
 #include "event.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
-#include "message.hpp"
+#include "pid.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
-#include <cstdlib>
-#include <cstring>
-#include <cstdio>
-#include <cmath>
-#include <cstdint>
-#include <algorithm>
+#include "transform.hpp"
 
 
-#define PI 3.14159265358979323846
+static constexpr float GIMBAL_MAX_SPEED = static_cast<float>(M_2PI) * 1.5f;
+
 class Action : public LibXR::Application {
-public:
+ public:
   /**
    *@brief 构造函数初始化数据成员
    *
    *@param hw 硬件容器
    *@param app 应用管理器
    *@param motor_yaw 电机实例化
-   *@param task_stack_depth 任务栈深度
    */
   Action(LibXR::HardwareContainer &hw, LibXR::ApplicationManager &app,
-         Motor* motor_yaw, uint32_t task_stack_depth) 
-      : motor_yaw_(motor_yaw){
-
+         Motor *motor_yaw, LibXR::PID<float>::Param position_pid_param)
+      : motor(motor_yaw), pid_position(position_pid_param) {
     UNUSED(hw);
     UNUSED(app);
 
-    thread_.Create(this, ThreadFunc, "ActionThread", task_stack_depth,
+    thread_.Create(this, ThreadFunc, "ActionThread", 2048,
                    LibXR::Thread::Priority::MEDIUM);
-
   }
 
   /**
@@ -58,122 +63,96 @@ public:
    * @param action action实例指针
    */
   static void ThreadFunc(Action *action) {
+    LibXR::Thread::Sleep(2);
+
     action->cmd.mode = ControlMode::MODE_CURRENT;
 
-    float target_yaw_angle = PI * 0.25f;//目标角度
-
-
-    extern pid_struct_t action_yaw_angle_pid;   // 角度环
-    extern pid_struct_t action_yaw_speed_pid;   // 速度环（输出电流）
-
-    // 速度环
-    action->pid_init(&action_yaw_speed_pid, 25.0f, 0, 0, 5000.0f, 16384.0f); 
-    // 角度环
-    action->pid_init(&action_yaw_angle_pid, 400.0f, 0, 0, 0, 400.0f);      
+    action->target_angle = action->now_angle + M_PI / 4.0f;
 
     while (true) {
-
+      // 更新电机反馈及状态
       action->Update();
-
-    const Feedback& feedback = action->motor_yaw_->GetFeedback();
-
-      target_yaw_angle = PI * 0.25f; //目标角度
-
-      // 1. 获取当前电机角度
-      float now_yaw_angle = feedback.abs_angle;
-
-       // 2. 角度环 → 期望速度
-        action->pid_calc(&action_yaw_angle_pid, target_yaw_angle, now_yaw_angle);
-
-        // 3. 速度环 → 期望电流
-        action->cmd.velocity = action->pid_calc(&action_yaw_speed_pid, 
-                 action_yaw_angle_pid.output,      // 期望速度
-                 feedback.velocity); // 实际速度
-
-        // 4. 发送电流控制命令
-        action->motor_yaw_->Control(action->cmd); 
-
-
-        LibXR::Thread::Sleep(10);
+      // 发送电流控制命令
+      action->Control();
+      LibXR::Thread::Sleep(2);
     }
   }
 
-   /**
+  /**
    * @brief 更新电机反馈及状态
    */
   void Update() {
-    motor_yaw_->Update();
+    this->motor->Update();
+    this->feedback_1 = this->motor->GetFeedback();
+
+    auto now = LibXR::Timebase::GetMicroseconds();
+    this->dt_ = (now - this->last_online_time_).ToSecondf();
+    this->last_online_time_ = now;
+    this->now_angle = this->feedback_1.abs_angle;
+    this->now_omega = this->feedback_1.omega;
   }
-  LibXR::Thread thread_;
+  /**
+   * @brief 核心控制函数
+   */
+  void Control() {
+    float output = 0.0f;
+    Solve(output, target_angle, dt_);
+    this->cmd.velocity = output;
+    this->motor->Control(this->cmd);
+  }
   void OnMonitor() override {}
 
-private:
-
-  //电机实例化
-  Motor* motor_yaw_;
-
-  //统一命令结构体
+ private:
+  LibXR::Thread thread_;
+  // 电机实例化
+  Motor *motor;
+  // 统一命令结构体
   MotorCmd cmd;
+  // 电机反馈
+  Feedback feedback_1;
 
-  //积分系数
-  typedef struct{
-  float kp;      // 比例
-    float ki;      // 积分
-    float kd;      // 微分
-    float i_max;   // 积分限幅
-    float out_max; // 输出限幅
-    float ref;     // 目标值
-    float fdb;     // 反馈值
-    float err[2];  // 误差历史
-    float p_out;
-    float i_out;
-    float d_out;
-    float output;
-} pid_struct_t;
+  // 串级PID参数
+  LibXR::PID<float> pid_position;
+  float now_angle = 0.0f;     // 当前角度
+  float target_angle = 0.0f;  // 目标角度
+  float now_omega = 0.0f;     // 当前角速度
+  float target_omega = 0.0f;  // 目标角速度
+  float j = 0.0f;             // 转动惯量
+  float last_omega = 0.0f;    // 上一次目标角速度
 
+  float dt_ = 0.0f;  ///< 控制周期时间间隔
+  LibXR::MicrosecondTimestamp last_online_time_;
 
+  /**
+   * @brief 控制核心解算
+   * @param output 输出量
+   * @param target_angle 目标角度
+   * @param dt 时间间隔
+   */
+  void Solve(float &output, const LibXR::CycleValue<float> &target_angle,
+             float dt) {
+    float error = target_angle - now_angle;
+    target_omega = pid_position.Calculate(error, 0.0f, dt);
 
-//闭环控制初始化
-void pid_init(pid_struct_t *pid, float kp, float ki, float kd, float i_max, float out_max)
-{
-  pid->kp      = kp;
-  pid->ki      = ki;
-  pid->kd      = kd;
-  pid->i_max   = i_max;
-  pid->out_max = out_max;
-    
-  // 建议把历史误差也清零（防止上电乱跳）
-  pid->err[0] = pid->err[1] = 0;
-  pid->i_out = 0;
-}
-//限幅函数
-void LIMIT_MIN_MAX(float *value, float min, float max)
-{
-    if (*value < min) *value = min;
-    else if (*value > max) *value = max;
-}
+    // 前馈
+    float ff = JFeedforward(target_omega, last_omega, dt, j);
+    last_omega = target_omega;
+    UNUSED(ff);
 
-//pid闭环控制
-float pid_calc(pid_struct_t *pid, float ref, float fdb)
-{
-    pid->ref = ref;
-    pid->fdb = fdb;
-    
-    // 更新误差（保存上一次误差用于微分）
-    pid->err[1] = pid->err[0];
-    pid->err[0] = pid->ref - pid->fdb;
-    
-    // P + I + D
-    pid->p_out  = pid->kp * pid->err[0];
-    pid->i_out += pid->ki * pid->err[0];           // 积分累加
-    pid->d_out  = pid->kd * (pid->err[0] - pid->err[1]);
-    
-    LIMIT_MIN_MAX(&pid->i_out, -pid->i_max, pid->i_max);   // 积分限幅
-    
-    pid->output = pid->p_out + pid->i_out + pid->d_out;
-    LIMIT_MIN_MAX(&pid->output, -pid->out_max, pid->out_max); // 输出限幅
-    
-    return pid->output;
-}
-
+    // 输出量
+    output = target_omega;
+  }
+  /**
+   * @brief 转动惯量前馈计算
+   * @param target_omega  本次目标角速度
+   * @param last_omega    上一次目标角速度
+   * @param dt_           时间间隔
+   * @param J             转动惯量
+   * @return              需要补偿的力矩
+   */
+  static float JFeedforward(float target_omega, float last_omega, float dt_,
+                            float J) {
+    float delta_omega = target_omega - last_omega;  // 角加速度近似
+    return (J * delta_omega / dt_);                 // τ = J·α
+  }
 };
