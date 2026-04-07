@@ -13,43 +13,58 @@ depends: []
 === END MANIFEST === */
 // clang-format on
 
-#include "app_framework.hpp"
-#include "pid.h"
 #include "RMMotor.hpp"
-#define task_stack_depth 1024*1024*50
-#define TARGET_ANGLE M_PI_4;
+#include "app_framework.hpp"
+#include "pid.hpp"
+#include "stm32f4xx_hal.h"
+#include "thread.hpp"
+using namespace LibXR;
 
+#define task_stack_depth 2048
+#define TARGET_ANGLE M_PI_4
+
+LibXR::HardwareContainer hw;
+LibXR::ApplicationManager app;
 LibXR::Thread thread_;
-RMMotor* motor;
-pid_struct_t pid_location;
-pid_struct_t pid_speed;
-
-static void ThreadFunc(RMMotor* motor) 
-{
-  pid_init(&pid_location, 30.0f, 0.0f, 0.0f, 300.0f, 300.0f);
-  pid_init(&pid_speed, 30.0f, 0.0f, 0.0f, 300.0f, 300.0f);
-
-  while (true) {
-    motor->Update();
-    feedback_ = motor->GetFeedback();
-    float pid_out_speed = pid_calc(&pid_location, TARGET_ANGLE, feedback_.abs_angle);
-    float pid_out = pid_calc(&pid_speed, pid_out_speed, feedback_.velocity);
-    motor->CurrentControl(pid_out); 
-    LibXR::Thread::Sleep(3); 
-  }
-
-}
 
 class Action : public LibXR::Application {
-public:
-  Action(LibXR::HardwareContainer &hw, LibXR::ApplicationManager &app) {
+ public:
+  Action(LibXR::HardwareContainer& hw, LibXR::ApplicationManager& app,
+         RMMotor* motor_, LibXR::PID<float>::Param speed_pid_param,
+         LibXR::PID<float>::Param position_pid_param)
+      : motor(motor_),
+        pid_speed(speed_pid_param),
+        pid_position(position_pid_param) {
     // Hardware initialization example:
     // auto dev = hw.template Find<LibXR::GPIO>("led");
     thread_.Create(this, ThreadFunc, "ActionThread", task_stack_depth,
-               LibXR::Thread::Priority::MEDIUM);
+                   LibXR::Thread::Priority::MEDIUM);
   }
-  
+
+  static void ThreadFunc(Action* action) {
+
+    // action->motor->Update();
+    // action->feedback = action->motor->GetFeedback();
+    LibXR::Thread::Sleep(5);
+    action->motor->Update();
+    action->feedback = action->motor->GetFeedback();
+    float target_angle = TARGET_ANGLE + action->feedback.abs_angle;
+
+    while (true) {
+      action->motor->Update();
+      action->feedback = action->motor->GetFeedback();
+      float pid_out =action->pid_position.Calculate(target_angle, action->feedback.abs_angle, 0.01);
+      action->motor->CurrentControl(pid_out);
+      LibXR::Thread::Sleep(10);
+    }
+  }
+
   void OnMonitor() override {}
-  
-private:
+
+ private:
+  RMMotor* motor;
+  Motor::Feedback feedback;
+
+  LibXR::PID<float> pid_position;
+  LibXR::PID<float> pid_speed;
 };
