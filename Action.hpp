@@ -66,5 +66,5 @@ class Action : public LibXR::Application {
   Motor::Feedback feedback;
 
   LibXR::PID<float> pid_position;
-  LibXR::PID<float> pid_speed;
+  LibXR::PID<float> pid_speed;//没用到
 };
