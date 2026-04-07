@@ -12,27 +12,40 @@ depends: []
 // clang-format on
 
 #include "app_framework.hpp"
+#include "libxr_def.hpp"
 #include "motor.hpp"
 
 class action : public LibXR::Application {
 public:
-  action(LibXR::HardwareContainer &hw, LibXR::ApplicationManager &app) {
-    motor_(hw, app, {               // ← 这里实例化电机
-        .feedback_id   = 0x205,       // 改成你的电机实际反馈 ID
-        .can_bus_name  = "can1",      // 你的板子通常是 can1
-        .reverse       = false        // 根据实际方向改
-      })
-{
-    // ================ 自动执行 45° 阶跃 ================
-    float current_deg = motor_.GetFeedback().position * 180.0f / M_PI;
-    motor_.SetTargetPosition(current_deg + 45.0f);   // 一上电就转 45 度
-}
-    // Hardware initialization example:
-    // auto dev = hw.template Find<LibXR::GPIO>("led");
-  }
-
+ action(LibXR::HardwareContainer& hw, LibXR::ApplicationManager& app,
+        motor* motor_1)
+     : motor_2_(motor_1) {
+   motor_2_->current_pos_ = 0.0f;  // 从 0° 开始
+  //  motor_2_->Initialize();
+   thread_.Create(this, ThreadFunc, "actionThread", 2048,
+                  LibXR::Thread::Priority::MEDIUM);
+   // ThreadFunc(this); // not needed: thread is already running
+ }
+ LibXR::Thread thread_;
   void OnMonitor() override {}
 
 private:
-motor motor_;
+  static constexpr uint32_t TASK_STACK_DEPTH = 512;
+
+  motor* motor_2_;
+
+      static void
+      ThreadFunc(action* self) {
+    LibXR::Thread::Sleep(2);
+    self->motor_2_->Update();
+    self->motor_2_->SetTargetPosition((self->motor_2_->current_pos_ + M_PI/4.0f));  // 每次增加 45°
+      LibXR::Thread::Sleep(2);  // 1s 周期
+
+      //self->motor_2_->Update();
+      while (true) {
+
+        self->motor_2_->Update();
+        LibXR::Thread::Sleep(1);  // 1ms 周期
+    }
+  }
 };
